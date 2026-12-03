@@ -407,11 +407,16 @@ impl<B: Clone> Pool<B> {
             }
         }
         if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            // Find the oldest block with room, breaking ties by slot.
+            let mut oldest = None;
+            for (i, block) in self.blocks.iter().enumerate() {
+                let Some(block) = block else { continue };
+                let candidate = (block.made, i);
+                if oldest.is_none_or(|best| candidate < best) && block.free.place(len, align).is_some() {
+                    oldest = Some(candidate);
+                }
+            }
+            found = oldest.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
         // A failed block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
@@ -1252,6 +1257,24 @@ mod tests {
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
         assert_eq!(made.get(), n);
         assert!(pool.take(BLOCK, 65536, 0, make).is_none());
+    }
+
+    #[test]
+    fn unripe_blocks_with_room_are_taken_in_age_and_slot_order() {
+        let mut pool = Pool::new(4, BLOCK);
+        for (memory, made) in [(0, 30), (1, 10), (2, 20), (3, 20)] {
+            let index = pool.add(memory, made);
+            let used = if memory == 1 { BLOCK } else { BLOCK / 2 };
+            let block = pool.blocks[index].as_mut().unwrap();
+            assert_eq!(block.free.take(used, 65536), Some(0));
+            block.used_to = used;
+        }
+        let ripe = Ripe { started: 31, finished: 9, ahead: 2 };
+        for memory in [2, 3, 0] {
+            let (piece, chosen, _) = pool.take_with(BLOCK / 2, 65536, 0, ripe, false, false, || panic!("must not grow")).unwrap();
+            assert_eq!((chosen, piece.start), (memory, BLOCK / 2));
+        }
+        assert!(pool.take_with(BLOCK / 2, 65536, 0, ripe, false, false, || panic!("must not grow")).is_none());
     }
 
     /// Hole-filling (`allow_grow = false`, `pack_fullest = true`) picks the
